@@ -1,757 +1,972 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import axios from 'axios';
-import { Coffee, Sun, Moon as MoonIcon, Apple, TrendingUp, Activity, Calendar, Check, Target, Flame, ChevronLeft, ChevronRight, Award, Zap, CheckCircle } from 'lucide-react';
+import { motion, AnimatePresence } from 'framer-motion';
+import { useAuth } from '../context/AuthContext';
+import {
+  Check,
+  Target,
+  Flame,
+  ChevronLeft,
+  ChevronRight,
+  Award,
+  Zap,
+  Calendar,
+  Settings,
+  Sparkles,
+  RefreshCw,
+  RotateCcw,
+  Lock,
+} from 'lucide-react';
+
+import { resolveMealImage, SLOT_DEFAULTS } from '../utils/mealImageResolver';
+import { Button, Card, Badge, Skeleton, AnimatedCounter } from '../components/ui';
+import { PageContainer } from '../components/PageContainer';
+
+const getMealImage = (mealType, mealName) => {
+  return resolveMealImage(mealName, mealType);
+};
+
+const mealEmojis = {
+  breakfast: '🌅',
+  lunch: '☀️',
+  dinner: '🌙',
+  snacks: '🍎',
+};
+
+// ─── Duration Presets ───────────────────────────────────────────────────────
+const DURATION_PRESETS = [
+  { label: '1 Week', weeks: 1, days: 7, unit: 'weeks', icon: '⚡' },
+  { label: '2 Weeks', weeks: 2, days: 14, unit: 'weeks', icon: '🔥' },
+  { label: '4 Weeks', weeks: 4, days: 28, unit: 'weeks', icon: '💪' },
+  { label: '8 Weeks', weeks: 8, days: 56, unit: 'weeks', icon: '🏋️' },
+  { label: '12 Weeks', weeks: 12, days: 84, unit: 'weeks', icon: '👑' },
+  { label: '30 Days', weeks: 5, days: 30, unit: 'days', icon: '📅' },
+];
 
 const DietPlan = () => {
+  const { user } = useAuth();
   const [dietData, setDietData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [generating, setGenerating] = useState(false);
+  const [error, setError] = useState(null);
   const [selectedWeek, setSelectedWeek] = useState(1);
-  const [completedMeals, setCompletedMeals] = useState({});
+  const [showDurationPicker, setShowDurationPicker] = useState(false);
+  const [customDaysInput, setCustomDaysInput] = useState('');
+
+  const [planDurationWeeks, setPlanDurationWeeks] = useState(4);
+  const [planDurationDays, setPlanDurationDays] = useState(28);
+  const [durationUnit, setDurationUnit] = useState('weeks');
+
+  // Completed meals tracking
+  const [completedMeals, setCompletedMeals] = useState(new Set());
+  const [togglingMeals, setTogglingMeals] = useState(new Set());
+
+  // Per-user duration storage key
+  const getDurationKey = useCallback(() => {
+    const userId = user?._id || user?.id || 'guest';
+    return `nutrigenie_plan_duration_${userId}`;
+  }, [user]);
+
+  // Per-user completed meals storage key
+  const getMealsStorageKey = useCallback(() => {
+    const userId = user?._id || user?.id || 'guest';
+    return `nutrigenie_completed_meals_${userId}`;
+  }, [user]);
+
+  // Read stored meals immediately on mount
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem(getMealsStorageKey());
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        if (Array.isArray(parsed)) {
+          setCompletedMeals(new Set(parsed));
+        }
+      }
+    } catch (e) {}
+  }, [getMealsStorageKey]);
+
+  const syncCompletedMeals = useCallback((mealsArrayOrSet) => {
+    const arr = Array.isArray(mealsArrayOrSet) ? mealsArrayOrSet : Array.from(mealsArrayOrSet || []);
+    setCompletedMeals((prev) => {
+      const merged = new Set([...prev, ...arr]);
+      try {
+        localStorage.setItem(getMealsStorageKey(), JSON.stringify(Array.from(merged)));
+      } catch (e) {}
+      return merged;
+    });
+  }, [getMealsStorageKey]);
+
+  useEffect(() => {
+    if (!dietData) return;
+    const list = Array.isArray(dietData.completedMealsList)
+      ? dietData.completedMealsList
+      : Array.isArray(dietData.completedMeals)
+      ? dietData.completedMeals
+      : Array.isArray(dietData.plan?.completedMeals)
+      ? dietData.plan.completedMeals
+      : [];
+    if (list.length > 0) {
+      syncCompletedMeals(list);
+    }
+  }, [dietData, syncCompletedMeals]);
+
+  const fetchDietPlan = useCallback(
+    async (forceRegen = false, targetWeeks = null, targetDays = null, targetUnit = null) => {
+      setLoading(true);
+      setError(null);
+
+      try {
+        const weeks = targetWeeks || user?.planDurationWeeks || 4;
+        const days = targetDays || (targetWeeks ? targetWeeks * 7 : user?.planDurationDays || 28);
+        const unit = targetUnit || user?.durationUnit || 'weeks';
+
+        if (!forceRegen) {
+          try {
+            const cachedRes = await axios.get(
+              `http://localhost:3001/api/diet/cached?weeks=${weeks}&days=${days}&unit=${unit}`
+            );
+            if (
+              cachedRes.data.hasCachedPlan &&
+              cachedRes.data.plan &&
+              cachedRes.data.plan.weeks?.length > 0
+            ) {
+              setDietData(cachedRes.data);
+              const activeWeeks = cachedRes.data.planDurationWeeks || weeks;
+              const activeDays = cachedRes.data.planDurationDays || activeWeeks * 7;
+              setPlanDurationWeeks(activeWeeks);
+              setPlanDurationDays(activeDays);
+              setDurationUnit(cachedRes.data.durationUnit || unit);
+              setLoading(false);
+              return;
+            }
+          } catch (cacheErr) {
+            console.warn('[DietPlan] Cache check failed, continuing to generate:', cacheErr.message);
+          }
+        }
+
+        setGenerating(true);
+        try {
+          const genRes = await axios.post('http://localhost:3001/api/diet/generate', {
+            planDurationWeeks: weeks,
+            planDurationDays: days,
+            durationUnit: unit,
+            foodPreferences: user?.foodPreferences || '',
+            allergies: user?.allergies || '',
+            forceRegenerate: forceRegen,
+          });
+
+          if (genRes.data && genRes.data.plan) {
+            setDietData(genRes.data);
+            const activeWeeks = genRes.data.planDurationWeeks || weeks;
+            const activeDays = genRes.data.planDurationDays || activeWeeks * 7;
+            setPlanDurationWeeks(activeWeeks);
+            setPlanDurationDays(activeDays);
+            setDurationUnit(genRes.data.durationUnit || unit);
+            setLoading(false);
+            setGenerating(false);
+            return;
+          }
+        } catch (genErr) {
+          console.warn('[DietPlan] Generation failed, trying fallback to any cached plan:', genErr.message);
+        }
+
+        try {
+          const fallbackRes = await axios.get('http://localhost:3001/api/diet/cached');
+          if (fallbackRes.data.hasCachedPlan && fallbackRes.data.plan) {
+            setDietData(fallbackRes.data);
+            const activeWeeks = fallbackRes.data.planDurationWeeks || 4;
+            setPlanDurationWeeks(activeWeeks);
+            setPlanDurationDays(fallbackRes.data.planDurationDays || activeWeeks * 7);
+            setDurationUnit(fallbackRes.data.durationUnit || 'weeks');
+            setLoading(false);
+            setGenerating(false);
+            return;
+          }
+        } catch (fbErr) {
+          console.error('[DietPlan] Fallback fetch also failed:', fbErr.message);
+        }
+
+        setError('Unable to load or generate meal plan. Please try again.');
+      } catch (err) {
+        console.error('[DietPlan] Unexpected error:', err);
+        setError(err.response?.data?.message || err.message || 'Failed to load meal plan.');
+      } finally {
+        setLoading(false);
+        setGenerating(false);
+      }
+    },
+    [user]
+  );
 
   useEffect(() => {
     fetchDietPlan();
-    loadCompletedMeals();
-  }, []);
+  }, [fetchDietPlan]);
 
-  useEffect(() => {
-    saveCompletedMeals();
-  }, [completedMeals]);
+  const changeDuration = async (preset) => {
+    setShowDurationPicker(false);
+    setPlanDurationWeeks(preset.weeks);
+    setPlanDurationDays(preset.days);
+    setDurationUnit(preset.unit);
+    setSelectedWeek(1);
+    localStorage.setItem(getDurationKey(), String(preset.days));
+    await fetchDietPlan(false, preset.weeks, preset.days, preset.unit);
+  };
 
-  const fetchDietPlan = async () => {
-    try {
-      const response = await axios.get('http://localhost:3001/api/diet/plan');
-      setDietData(response.data);
-    } catch (error) {
-      console.error('Error fetching diet plan:', error);
-    } finally {
-      setLoading(false);
+  const handleCustomDurationSubmit = async () => {
+    const days = parseInt(customDaysInput, 10);
+    if (!days || days < 1 || days > 90) {
+      alert('Please enter a valid duration between 1 and 90 days.');
+      return;
     }
-  };
-
-  const loadCompletedMeals = () => {
-    const saved = localStorage.getItem('nutrigenie_completed_meals');
-    if (saved) {
-      setCompletedMeals(JSON.parse(saved));
-    }
-  };
-
-  const saveCompletedMeals = () => {
-    localStorage.setItem('nutrigenie_completed_meals', JSON.stringify(completedMeals));
-  };
-
-  const toggleMealComplete = (day, mealType) => {
-    const key = `day${day}-${mealType}`;
-    setCompletedMeals(prev => ({
-      ...prev,
-      [key]: !prev[key]
-    }));
-  };
-
-  const isMealCompleted = (day, mealType) => {
-    return completedMeals[`day${day}-${mealType}`] || false;
-  };
-
-  const getDayProgress = (day) => {
-    const meals = ['breakfast', 'lunch', 'dinner', 'snacks'];
-    const completed = meals.filter(meal => isMealCompleted(day, meal)).length;
-    return (completed / meals.length) * 100;
-  };
-
-  const getOverallProgress = () => {
-    let totalMeals = 0;
-    let completedCount = 0;
-    for (let day = 1; day <= 30; day++) {
-      ['breakfast', 'lunch', 'dinner', 'snacks'].forEach(meal => {
-        totalMeals++;
-        if (isMealCompleted(day, meal)) completedCount++;
-      });
-    }
-    return Math.round((completedCount / totalMeals) * 100);
-  };
-
-  const getDaysCompleted = () => {
-    let daysCompleted = 0;
-    for (let day = 1; day <= 30; day++) {
-      if (getDayProgress(day) === 100) daysCompleted++;
-    }
-    return daysCompleted;
-  };
-
-  const mealIcons = {
-    breakfast: <Coffee className="w-5 h-5" />,
-    lunch: <Sun className="w-5 h-5" />,
-    dinner: <MoonIcon className="w-5 h-5" />,
-    snacks: <Apple className="w-5 h-5" />
-  };
-
-  const mealColors = {
-    breakfast: 'from-yellow-500 to-orange-500',
-    lunch: 'from-orange-500 to-red-500',
-    dinner: 'from-purple-500 to-indigo-500',
-    snacks: 'from-green-500 to-teal-500'
-  };
-
-  // Comprehensive Indian Food Image Database
-  const foodImageDatabase = {
-    // Breakfast items - Prioritize longer, more specific keywords
-    'masala dosa': 'https://images.unsplash.com/photo-1630383249896-424e482df921?w=400&h=300&fit=crop',
-    'dosa': 'https://images.unsplash.com/photo-1630383249896-424e482df921?w=400&h=300&fit=crop',
-    'rava dosa': 'https://images.unsplash.com/photo-1630383249896-424e482df921?w=400&h=300&fit=crop',
-    'ragi dosa': 'https://images.unsplash.com/photo-1630383249896-424e482df921?w=400&h=300&fit=crop',
-    'rava idli': 'https://images.unsplash.com/photo-1589301760014-d929f3979dbc?w=400&h=300&fit=crop',
-    'idli': 'https://images.unsplash.com/photo-1589301760014-d929f3979dbc?w=400&h=300&fit=crop',
-    'aloo paratha': 'https://images.unsplash.com/photo-1626074353765-517a681e40be?w=400&h=300&fit=crop',
-    'stuffed paratha': 'https://images.unsplash.com/photo-1626074353765-517a681e40be?w=400&h=300&fit=crop',
-    'methi thepla': 'https://images.unsplash.com/photo-1606491956689-2ea866880c84?w=400&h=300&fit=crop',
-    'paratha': 'https://images.unsplash.com/photo-1626074353765-517a681e40be?w=400&h=300&fit=crop',
-    'poha': 'https://images.unsplash.com/photo-1606491956689-2ea866880c84?w=400&h=300&fit=crop',
-    'oats upma': 'https://images.unsplash.com/photo-1517673132405-a56a62b18caf?w=400&h=300&fit=crop',
-    'quinoa upma': 'https://images.unsplash.com/photo-1586201375761-83865001e31c?w=400&h=300&fit=crop',
-    'upma': 'https://images.unsplash.com/photo-1645696141596-79c1c49730ca?w=400&h=300&fit=crop',
-    'paneer sandwich': 'https://images.unsplash.com/photo-1528735602780-2552fd46c7af?w=400&h=300&fit=crop',
-    'sprouts sandwich': 'https://images.unsplash.com/photo-1528735602780-2552fd46c7af?w=400&h=300&fit=crop',
-    'sandwich': 'https://images.unsplash.com/photo-1528735602780-2552fd46c7af?w=400&h=300&fit=crop',
-    'thepla': 'https://images.unsplash.com/photo-1606491956689-2ea866880c84?w=400&h=300&fit=crop',
-    'besan chilla': 'https://images.unsplash.com/photo-1601050690597-df0568f70950?w=400&h=300&fit=crop',
-    'moong dal cheela': 'https://images.unsplash.com/photo-1601050690597-df0568f70950?w=400&h=300&fit=crop',
-    'chilla': 'https://images.unsplash.com/photo-1601050690597-df0568f70950?w=400&h=300&fit=crop',
-    'cheela': 'https://images.unsplash.com/photo-1601050690597-df0568f70950?w=400&h=300&fit=crop',
-    'uttapam': 'https://images.unsplash.com/photo-1630383249896-424e482df921?w=400&h=300&fit=crop',
-    'oats pancakes': 'https://images.unsplash.com/photo-1567620905732-2d1ec7ab7445?w=400&h=300&fit=crop',
-    'oats': 'https://images.unsplash.com/photo-1517673132405-a56a62b18caf?w=400&h=300&fit=crop',
-    'sabudana khichdi': 'https://images.unsplash.com/photo-1606491956689-2ea866880c84?w=400&h=300&fit=crop',
-    'sabudana': 'https://images.unsplash.com/photo-1606491956689-2ea866880c84?w=400&h=300&fit=crop',
-    'vermicelli upma': 'https://images.unsplash.com/photo-1645696141596-79c1c49730ca?w=400&h=300&fit=crop',
-    'vermicelli': 'https://images.unsplash.com/photo-1645696141596-79c1c49730ca?w=400&h=300&fit=crop',
-    'puri bhaji': 'https://images.unsplash.com/photo-1626074353765-517a681e40be?w=400&h=300&fit=crop',
-    'puri': 'https://images.unsplash.com/photo-1626074353765-517a681e40be?w=400&h=300&fit=crop',
-    'egg bhurji': 'https://images.unsplash.com/photo-1482049016688-2d3e1b311543?w=400&h=300&fit=crop',
-    'omelette': 'https://images.unsplash.com/photo-1482049016688-2d3e1b311543?w=400&h=300&fit=crop',
-    'egg': 'https://images.unsplash.com/photo-1482049016688-2d3e1b311543?w=400&h=300&fit=crop',
-    'pancake': 'https://images.unsplash.com/photo-1567620905732-2d1ec7ab7445?w=400&h=300&fit=crop',
-    'bread pakora': 'https://images.unsplash.com/photo-1509440159596-0249088772ff?w=400&h=300&fit=crop',
-    'bread': 'https://images.unsplash.com/photo-1509440159596-0249088772ff?w=400&h=300&fit=crop',
-    'toast': 'https://images.unsplash.com/photo-1509440159596-0249088772ff?w=400&h=300&fit=crop',
-    'medu vada': 'https://images.unsplash.com/photo-1606491956689-2ea866880c84?w=400&h=300&fit=crop',
-    'vada': 'https://images.unsplash.com/photo-1606491956689-2ea866880c84?w=400&h=300&fit=crop',
-    'corn flakes': 'https://images.unsplash.com/photo-1517673132405-a56a62b18caf?w=400&h=300&fit=crop',
-    'cornflakes': 'https://images.unsplash.com/photo-1517673132405-a56a62b18caf?w=400&h=300&fit=crop',
-    'sprouts': 'https://images.unsplash.com/photo-1540189549336-e6e99c3679fe?w=400&h=300&fit=crop',
-    'pesarattu': 'https://images.unsplash.com/photo-1630383249896-424e482df921?w=400&h=300&fit=crop',
-    'suji halwa': 'https://images.unsplash.com/photo-1599487488170-d11ec9c172f0?w=400&h=300&fit=crop',
-    
-    // Lunch/Dinner items
-    'dal tadka': 'https://images.unsplash.com/photo-1546833999-b9f581a1996d?w=400&h=300&fit=crop',
-    'rajma masala': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'chole bhature': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'paneer butter masala': 'https://images.unsplash.com/photo-1631452180519-c014fe946bc7?w=400&h=300&fit=crop',
-    'palak paneer': 'https://images.unsplash.com/photo-1631452180519-c014fe946bc7?w=400&h=300&fit=crop',
-    'matar paneer': 'https://images.unsplash.com/photo-1631452180519-c014fe946bc7?w=400&h=300&fit=crop',
-    'paneer tikka': 'https://images.unsplash.com/photo-1631452180519-c014fe946bc7?w=400&h=300&fit=crop',
-    'kadhi pakora': 'https://images.unsplash.com/photo-1546833999-b9f581a1996d?w=400&h=300&fit=crop',
-    'dal makhani': 'https://images.unsplash.com/photo-1546833999-b9f581a1996d?w=400&h=300&fit=crop',
-    'dal': 'https://images.unsplash.com/photo-1546833999-b9f581a1996d?w=400&h=300&fit=crop',
-    'sambar rice': 'https://images.unsplash.com/photo-1589301760014-d929f3979dbc?w=400&h=300&fit=crop',
-    'jeera rice': 'https://images.unsplash.com/photo-1516684732162-798a0062be99?w=400&h=300&fit=crop',
-    'brown rice': 'https://images.unsplash.com/photo-1516684732162-798a0062be99?w=400&h=300&fit=crop',
-    'rice': 'https://images.unsplash.com/photo-1516684732162-798a0062be99?w=400&h=300&fit=crop',
-    'rajma': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'chole': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'veg pulao': 'https://images.unsplash.com/photo-1563379091339-03b21ab4a4f8?w=400&h=300&fit=crop',
-    'vegetable pulao': 'https://images.unsplash.com/photo-1563379091339-03b21ab4a4f8?w=400&h=300&fit=crop',
-    'pulao': 'https://images.unsplash.com/photo-1563379091339-03b21ab4a4f8?w=400&h=300&fit=crop',
-    'paneer': 'https://images.unsplash.com/photo-1631452180519-c014fe946bc7?w=400&h=300&fit=crop',
-    'curry': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'chapati': 'https://images.unsplash.com/photo-1626074353765-517a681e40be?w=400&h=300&fit=crop',
-    'roti': 'https://images.unsplash.com/photo-1626074353765-517a681e40be?w=400&h=300&fit=crop',
-    'butter naan': 'https://images.unsplash.com/photo-1566843972142-a7fcb70de4a3?w=400&h=300&fit=crop',
-    'naan': 'https://images.unsplash.com/photo-1566843972142-a7fcb70de4a3?w=400&h=300&fit=crop',
-    'sambar': 'https://images.unsplash.com/photo-1589301760014-d929f3979dbc?w=400&h=300&fit=crop',
-    'kadhi': 'https://images.unsplash.com/photo-1546833999-b9f581a1996d?w=400&h=300&fit=crop',
-    'palak': 'https://images.unsplash.com/photo-1631452180519-c014fe946bc7?w=400&h=300&fit=crop',
-    'aloo': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'matar': 'https://images.unsplash.com/photo-1631452180519-c014fe946bc7?w=400&h=300&fit=crop',
-    'bhindi': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'vegetable khichdi': 'https://images.unsplash.com/photo-1516684732162-798a0062be99?w=400&h=300&fit=crop',
-    'khichdi': 'https://images.unsplash.com/photo-1516684732162-798a0062be99?w=400&h=300&fit=crop',
-    'raita': 'https://images.unsplash.com/photo-1623992854795-f54b0220d243?w=400&h=300&fit=crop',
-    'salad': 'https://images.unsplash.com/photo-1540189549336-e6e99c3679fe?w=400&h=300&fit=crop',
-    'vegetable soup': 'https://images.unsplash.com/photo-1547592166-23ac45744acd?w=400&h=300&fit=crop',
-    'soup': 'https://images.unsplash.com/photo-1547592166-23ac45744acd?w=400&h=300&fit=crop',
-    'veg thali': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'thali': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'bhatura': 'https://images.unsplash.com/photo-1626074353765-517a681e40be?w=400&h=300&fit=crop',
-    'tofu curry': 'https://images.unsplash.com/photo-1546069901-eacef0df6022?w=400&h=300&fit=crop',
-    'tofu': 'https://images.unsplash.com/photo-1546069901-eacef0df6022?w=400&h=300&fit=crop',
-    'quinoa salad': 'https://images.unsplash.com/photo-1540189549336-e6e99c3679fe?w=400&h=300&fit=crop',
-    'quinoa': 'https://images.unsplash.com/photo-1586201375761-83865001e31c?w=400&h=300&fit=crop',
-    'wheat pasta': 'https://images.unsplash.com/photo-1621996346565-e3dbc646d9a9?w=400&h=300&fit=crop',
-    'pasta': 'https://images.unsplash.com/photo-1621996346565-e3dbc646d9a9?w=400&h=300&fit=crop',
-    'aloo gobi': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'baingan bharta': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'mushroom curry': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'mushroom': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'dum aloo': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'kofta curry': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'kofta': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'paneer bhurji': 'https://images.unsplash.com/photo-1631452180519-c014fe946bc7?w=400&h=300&fit=crop',
-    'aloo matar': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'egg curry': 'https://images.unsplash.com/photo-1482049016688-2d3e1b311543?w=400&h=300&fit=crop',
-    'veg fried rice': 'https://images.unsplash.com/photo-1516684732162-798a0062be99?w=400&h=300&fit=crop',
-    'fried rice': 'https://images.unsplash.com/photo-1516684732162-798a0062be99?w=400&h=300&fit=crop',
-    'manchurian': 'https://images.unsplash.com/photo-1626074353765-517a681e40be?w=400&h=300&fit=crop',
-    'soya chunk': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'soya': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'lauki': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'methi malai paneer': 'https://images.unsplash.com/photo-1631452180519-c014fe946bc7?w=400&h=300&fit=crop',
-    'grilled paneer': 'https://images.unsplash.com/photo-1631452180519-c014fe946bc7?w=400&h=300&fit=crop',
-    'vegetable korma': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'korma': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'bhindi masala': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'chana masala': 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    'moong dal': 'https://images.unsplash.com/photo-1546833999-b9f581a1996d?w=400&h=300&fit=crop',
-    'toor dal': 'https://images.unsplash.com/photo-1546833999-b9f581a1996d?w=400&h=300&fit=crop',
-    'chana dal': 'https://images.unsplash.com/photo-1546833999-b9f581a1996d?w=400&h=300&fit=crop',
-    'mixed dal': 'https://images.unsplash.com/photo-1546833999-b9f581a1996d?w=400&h=300&fit=crop',
-    'dal fry': 'https://images.unsplash.com/photo-1546833999-b9f581a1996d?w=400&h=300&fit=crop',
-    'palak dal': 'https://images.unsplash.com/photo-1546833999-b9f581a1996d?w=400&h=300&fit=crop',
-    'paneer wrap': 'https://images.unsplash.com/photo-1626700051175-6818013e1d4f?w=400&h=300&fit=crop',
-    'wrap': 'https://images.unsplash.com/photo-1626700051175-6818013e1d4f?w=400&h=300&fit=crop',
-    'millet khichdi': 'https://images.unsplash.com/photo-1586201375761-83865001e31c?w=400&h=300&fit=crop',
-    'millet': 'https://images.unsplash.com/photo-1586201375761-83865001e31c?w=400&h=300&fit=crop',
-    'vegetable noodle': 'https://images.unsplash.com/photo-1569718212165-3a8278d5f624?w=400&h=300&fit=crop',
-    'noodle': 'https://images.unsplash.com/photo-1569718212165-3a8278d5f624?w=400&h=300&fit=crop',
-    'grilled veg sandwich': 'https://images.unsplash.com/photo-1528735602780-2552fd46c7af?w=400&h=300&fit=crop',
-    'grilled tofu': 'https://images.unsplash.com/photo-1546069901-eacef0df6022?w=400&h=300&fit=crop',
-    'stuffed roti': 'https://images.unsplash.com/photo-1626074353765-517a681e40be?w=400&h=300&fit=crop',
-    'egg white omelette': 'https://images.unsplash.com/photo-1482049016688-2d3e1b311543?w=400&h=300&fit=crop',
-    
-    // Snacks
-    'sprouted moong': 'https://images.unsplash.com/photo-1540189549336-e6e99c3679fe?w=400&h=300&fit=crop',
-    'roasted chana': 'https://images.unsplash.com/photo-1606491956689-2ea866880c84?w=400&h=300&fit=crop',
-    'fruit chaat': 'https://images.unsplash.com/photo-1619566636858-adf3ef46400b?w=400&h=300&fit=crop',
-    'mixed nuts': 'https://images.unsplash.com/photo-1599599810769-bcde5a160d32?w=400&h=300&fit=crop',
-    'chana': 'https://images.unsplash.com/photo-1606491956689-2ea866880c84?w=400&h=300&fit=crop',
-    'fruit': 'https://images.unsplash.com/photo-1619566636858-adf3ef46400b?w=400&h=300&fit=crop',
-    'nuts': 'https://images.unsplash.com/photo-1599599810769-bcde5a160d32?w=400&h=300&fit=crop',
-    'cutlet': 'https://images.unsplash.com/photo-1606491956689-2ea866880c84?w=400&h=300&fit=crop',
-    'dhokla': 'https://images.unsplash.com/photo-1626082910972-91e78935c13e?w=400&h=300&fit=crop',
-    'makhana': 'https://images.unsplash.com/photo-1599599810769-bcde5a160d32?w=400&h=300&fit=crop',
-    'banana': 'https://images.unsplash.com/photo-1571771894821-ce9b6c11b08e?w=400&h=300&fit=crop',
-    'buttermilk': 'https://images.unsplash.com/photo-1523473827533-2a64d0d36748?w=400&h=300&fit=crop',
-    'apple': 'https://images.unsplash.com/photo-1568702846914-96b305d2aaeb?w=400&h=300&fit=crop',
-    'roasted peanuts': 'https://images.unsplash.com/photo-1599599810769-bcde5a160d32?w=400&h=300&fit=crop',
-    'peanuts': 'https://images.unsplash.com/photo-1599599810769-bcde5a160d32?w=400&h=300&fit=crop',
-    'greek yogurt': 'https://images.unsplash.com/photo-1488477181946-6428a0291777?w=400&h=300&fit=crop',
-    'yogurt': 'https://images.unsplash.com/photo-1488477181946-6428a0291777?w=400&h=300&fit=crop',
-    'boiled egg': 'https://images.unsplash.com/photo-1482049016688-2d3e1b311543?w=400&h=300&fit=crop',
-    'roasted corn': 'https://images.unsplash.com/photo-1551754655-cd27e38d2076?w=400&h=300&fit=crop',
-    'steamed corn': 'https://images.unsplash.com/photo-1551754655-cd27e38d2076?w=400&h=300&fit=crop',
-    'corn': 'https://images.unsplash.com/photo-1551754655-cd27e38d2076?w=400&h=300&fit=crop',
-    'chips': 'https://images.unsplash.com/photo-1566478989037-eec170784d0b?w=400&h=300&fit=crop',
-    'crackers': 'https://images.unsplash.com/photo-1509440159596-0249088772ff?w=400&h=300&fit=crop',
-    'smoothie': 'https://images.unsplash.com/photo-1505252585461-04db1eb84625?w=400&h=300&fit=crop',
-    'cookies': 'https://images.unsplash.com/photo-1499636136210-6f4ee915583e?w=400&h=300&fit=crop',
-    'bar': 'https://images.unsplash.com/photo-1623428187969-5da2dcea5ebf?w=400&h=300&fit=crop',
-    'bhel': 'https://images.unsplash.com/photo-1606491956689-2ea866880c84?w=400&h=300&fit=crop'
-  };
-
-  // Default fallback images for each meal type
-  const defaultImages = {
-    breakfast: 'https://images.unsplash.com/photo-1533089860892-a7c6f0a88666?w=400&h=300&fit=crop',
-    lunch: 'https://images.unsplash.com/photo-1585937421612-70a008356fbe?w=400&h=300&fit=crop',
-    dinner: 'https://images.unsplash.com/photo-1565299624946-b28f40a0ae38?w=400&h=300&fit=crop',
-    snacks: 'https://images.unsplash.com/photo-1599487488170-d11ec9c172f0?w=400&h=300&fit=crop'
-  };
-
-  const getMealImage = (mealType, day) => {
-    const meal = getMealForDay(day, mealType);
-    const mealName = meal.name.toLowerCase();
-    
-    // Sort keywords by length (longest first) for better matching
-    const sortedKeywords = Object.entries(foodImageDatabase)
-      .sort((a, b) => b[0].length - a[0].length);
-    
-    // Find first matching keyword (will be the longest due to sorting)
-    for (const [keyword, imageUrl] of sortedKeywords) {
-      if (mealName.includes(keyword)) {
-        return imageUrl;
-      }
-    }
-    
-    // If no match found, return default image for meal type
-    return defaultImages[mealType];
-  };
-
-  // Varied Indian Meals Database (30 unique variations per meal type for 30 days)
-  const mealVariations = {
-    breakfast: [
-      { name: 'Masala Dosa with Sambar & Coconut Chutney', calories: 350, protein: 8 },
-      { name: 'Aloo Paratha with Curd & Pickle', calories: 420, protein: 12 },
-      { name: 'Idli Sambar with Tomato Chutney', calories: 280, protein: 9 },
-      { name: 'Poha with Peanuts & Lemon', calories: 310, protein: 7 },
-      { name: 'Upma with Vegetables & Curry Leaves', calories: 300, protein: 8 },
-      { name: 'Paneer Sandwich with Green Chutney', calories: 380, protein: 15 },
-      { name: 'Methi Thepla with Curd', calories: 340, protein: 10 },
-      { name: 'Besan Chilla with Mint Chutney', calories: 290, protein: 12 },
-      { name: 'Uttapam with Mixed Vegetables', calories: 320, protein: 9 },
-      { name: 'Oats Upma with Vegetables', calories: 270, protein: 8 },
-      { name: 'Rava Idli with Coconut Chutney', calories: 295, protein: 7 },
-      { name: 'Sabudana Khichdi with Peanuts', calories: 330, protein: 6 },
-      { name: 'Moong Dal Cheela with Tomato Chutney', calories: 285, protein: 11 },
-      { name: 'Vermicelli Upma with Vegetables', calories: 305, protein: 7 },
-      { name: 'Ragi Dosa with Sambar', calories: 275, protein: 8 },
-      { name: 'Puri Bhaji with Aloo Sabzi', calories: 450, protein: 9 },
-      { name: 'Egg Bhurji with Toast (2 slices)', calories: 320, protein: 18 },
-      { name: 'Oats Pancakes with Honey', calories: 290, protein: 9 },
-      { name: 'Pesarattu with Ginger Chutney', calories: 310, protein: 10 },
-      { name: 'Suji Halwa with Milk', calories: 340, protein: 8 },
-      { name: 'Bread Pakora (2) with Chutney', calories: 360, protein: 8 },
-      { name: 'Quinoa Upma with Vegetables', calories: 280, protein: 9 },
-      { name: 'Stuffed Paratha with Raita', calories: 410, protein: 11 },
-      { name: 'Rawa Dosa with Potato Filling', calories: 325, protein: 7 },
-      { name: 'Vegetable Poha with Curry Leaves', calories: 295, protein: 6 },
-      { name: 'Omelette with Whole Wheat Toast', calories: 315, protein: 17 },
-      { name: 'Medu Vada (2) with Sambar', calories: 340, protein: 8 },
-      { name: 'Corn Flakes with Milk & Fruits', calories: 265, protein: 8 },
-      { name: 'Mixed Vegetable Paratha with Curd', calories: 395, protein: 10 },
-      { name: 'Sprouts Sandwich with Mint Chutney', calories: 305, protein: 12 }
-    ],
-    lunch: [
-      { name: 'Dal Tadka, Jeera Rice, Roti, Mixed Veg Curry', calories: 550, protein: 18 },
-      { name: 'Rajma Masala, Brown Rice, Salad, Raita', calories: 580, protein: 20 },
-      { name: 'Chole Bhature with Onion & Pickle', calories: 650, protein: 16 },
-      { name: 'Vegetable Biryani with Raita & Papad', calories: 520, protein: 14 },
-      { name: 'Paneer Butter Masala, Naan, Dal Fry', calories: 620, protein: 22 },
-      { name: 'Sambar Rice with Appalam & Curd', calories: 480, protein: 12 },
-      { name: 'Kadhi Pakora with Steamed Rice', calories: 510, protein: 13 },
-      { name: 'Mix Veg Curry, Chapati (3), Dal, Salad', calories: 530, protein: 17 },
-      { name: 'Palak Paneer, Roti (2), Jeera Rice', calories: 570, protein: 21 },
-      { name: 'Aloo Gobi, Dal Makhani, Rice, Roti', calories: 540, protein: 16 },
-      { name: 'Matar Paneer, Pulao, Raita', calories: 590, protein: 19 },
-      { name: 'Baingan Bharta, Chapati (3), Dal', calories: 505, protein: 15 },
-      { name: 'Veg Pulao, Boondi Raita, Papad', calories: 495, protein: 12 },
-      { name: 'Chana Masala, Jeera Rice, Roti (2)', calories: 560, protein: 18 },
-      { name: 'Mushroom Curry, Brown Rice, Salad', calories: 485, protein: 14 },
-      { name: 'Paneer Tikka Masala, Butter Naan, Dal', calories: 635, protein: 23 },
-      { name: 'Vegetable Korma, Pulao, Cucumber Raita', calories: 555, protein: 15 },
-      { name: 'Bhindi Masala, Roti (3), Moong Dal', calories: 520, protein: 16 },
-      { name: 'Dum Aloo, Jeera Rice, Mixed Dal', calories: 575, protein: 17 },
-      { name: 'Tofu Curry, Brown Rice, Salad', calories: 510, protein: 20 },
-      { name: 'Kofta Curry, Naan, Dal Fry', calories: 610, protein: 18 },
-      { name: 'Veg Thali: Dal, Sabzi, Roti, Rice', calories: 545, protein: 19 },
-      { name: 'Paneer Bhurji, Roti (2), Raita', calories: 525, protein: 22 },
-      { name: 'Aloo Matar, Chapati (3), Dal', calories: 500, protein: 14 },
-      { name: 'Egg Curry, Rice, Salad', calories: 535, protein: 21 },
-      { name: 'Veg Fried Rice with Manchurian', calories: 580, protein: 13 },
-      { name: 'Soya Chunk Curry, Roti (2), Rice', calories: 555, protein: 24 },
-      { name: 'Lauki Kofta Curry, Pulao, Raita', calories: 530, protein: 16 },
-      { name: 'Methi Malai Paneer, Naan, Dal', calories: 600, protein: 20 },
-      { name: 'Veg Biryani Bowl with Raita & Salad', calories: 515, protein: 15 }
-    ],
-    dinner: [
-      { name: 'Khichdi with Curd & Papad', calories: 400, protein: 12 },
-      { name: 'Chapati (2) with Dal & Bhindi Masala', calories: 420, protein: 14 },
-      { name: 'Vegetable Pulao with Raita', calories: 450, protein: 11 },
-      { name: 'Moong Dal Cheela with Green Chutney', calories: 320, protein: 15 },
-      { name: 'Mixed Veg Curry with Roti (2) & Salad', calories: 380, protein: 13 },
-      { name: 'Paneer Tikka with Mint Chutney & Salad', calories: 350, protein: 20 },
-      { name: 'Vegetable Soup with Whole Wheat Bread', calories: 310, protein: 9 },
-      { name: 'Roti (2), Dal Tadka, Lauki Curry', calories: 390, protein: 13 },
-      { name: 'Grilled Paneer Sandwich with Soup', calories: 360, protein: 16 },
-      { name: 'Vegetable Khichdi with Curd', calories: 410, protein: 12 },
-      { name: 'Roti (2) with Palak Dal & Salad', calories: 375, protein: 14 },
-      { name: 'Quinoa Salad with Grilled Vegetables', calories: 340, protein: 11 },
-      { name: 'Chapati (2), Rajma, Cucumber Salad', calories: 425, protein: 15 },
-      { name: 'Veg Clear Soup with Multigrain Bread', calories: 295, protein: 8 },
-      { name: 'Roti (2), Aloo Curry, Sprouts Salad', calories: 395, protein: 12 },
-      { name: 'Paneer Salad Bowl with Hummus', calories: 370, protein: 18 },
-      { name: 'Khichdi with Mixed Vegetables', calories: 385, protein: 11 },
-      { name: 'Roti (2), Chana Dal, Beetroot Salad', calories: 405, protein: 14 },
-      { name: 'Grilled Veg Sandwich with Tomato Soup', calories: 355, protein: 10 },
-      { name: 'Brown Rice, Dal, Stir-fried Veggies', calories: 415, protein: 13 },
-      { name: 'Stuffed Roti (2) with Curd', calories: 430, protein: 12 },
-      { name: 'Vegetable Noodle Soup Bowl', calories: 325, protein: 9 },
-      { name: 'Roti (2), Moong Dal, Cabbage Sabzi', calories: 380, protein: 13 },
-      { name: 'Paneer Wrap with Green Salad', calories: 395, protein: 17 },
-      { name: 'Millet Khichdi with Buttermilk', calories: 365, protein: 10 },
-      { name: 'Roti (2), Mix Dal, Carrot Salad', calories: 400, protein: 14 },
-      { name: 'Egg White Omelette with Salad', calories: 280, protein: 18 },
-      { name: 'Wheat Pasta with Vegetables', calories: 420, protein: 12 },
-      { name: 'Roti (2), Toor Dal, Pumpkin Curry', calories: 390, protein: 13 },
-      { name: 'Grilled Tofu Salad with Quinoa', calories: 345, protein: 16 }
-    ],
-    snacks: [
-      { name: 'Sprouted Moong Salad with Lemon', calories: 150, protein: 8 },
-      { name: 'Roasted Chana (Chickpeas) - 1 cup', calories: 180, protein: 10 },
-      { name: 'Fruit Chaat with Chaat Masala', calories: 120, protein: 3 },
-      { name: 'Mixed Nuts (Almonds, Walnuts, Cashews)', calories: 200, protein: 7 },
-      { name: 'Vegetable Cutlet (2) with Chutney', calories: 170, protein: 5 },
-      { name: 'Dhokla (2 pieces) with Green Chutney', calories: 160, protein: 6 },
-      { name: 'Roasted Makhana (Fox Nuts) - 1 bowl', calories: 130, protein: 4 },
-      { name: 'Cucumber Raita with Jeera', calories: 100, protein: 4 },
-      { name: 'Banana with Peanut Butter', calories: 190, protein: 6 },
-      { name: 'Masala Buttermilk with Roasted Papad', calories: 110, protein: 5 },
-      { name: 'Apple Slices with Almond Butter', calories: 175, protein: 5 },
-      { name: 'Roasted Peanuts - 1/2 cup', calories: 165, protein: 7 },
-      { name: 'Greek Yogurt with Berries', calories: 140, protein: 10 },
-      { name: 'Boiled Egg (2) with Salt & Pepper', calories: 155, protein: 13 },
-      { name: 'Vegetable Soup - 1 bowl', calories: 95, protein: 3 },
-      { name: 'Roasted Corn with Lime & Chili', calories: 125, protein: 4 },
-      { name: 'Paneer Cubes (50g) with Mint Chutney', calories: 145, protein: 9 },
-      { name: 'Trail Mix (Nuts & Dried Fruits)', calories: 185, protein: 6 },
-      { name: 'Wheat Crackers with Hummus', calories: 155, protein: 5 },
-      { name: 'Steamed Corn Chaat', calories: 135, protein: 4 },
-      { name: 'Baked Sweet Potato Chips', calories: 140, protein: 2 },
-      { name: 'Carrot & Cucumber Sticks with Dip', calories: 90, protein: 3 },
-      { name: 'Multigrain Cookies (2) with Tea', calories: 160, protein: 4 },
-      { name: 'Roasted Sunflower Seeds', calories: 170, protein: 6 },
-      { name: 'Fruit Smoothie with Oats', calories: 195, protein: 5 },
-      { name: 'Boiled Black Chana Chaat', calories: 145, protein: 8 },
-      { name: 'Rice Cakes with Avocado', calories: 150, protein: 4 },
-      { name: 'Protein Bar (Homemade)', calories: 180, protein: 8 },
-      { name: 'Bhel Puri (Light)', calories: 135, protein: 4 },
-      { name: 'Green Tea with Marie Biscuits (2)', calories: 100, protein: 2 }
-    ]
+    const weeks = Math.max(1, Math.min(12, Math.ceil(days / 7)));
+    setShowDurationPicker(false);
+    setPlanDurationWeeks(weeks);
+    setPlanDurationDays(days);
+    setDurationUnit('days');
+    setSelectedWeek(1);
+    localStorage.setItem(getDurationKey(), String(days));
+    await fetchDietPlan(false, weeks, days, 'days');
   };
 
   const getMealForDay = (day, mealType) => {
-    const variations = mealVariations[mealType];
-    // Each day gets a unique meal (day 1 = index 0, day 2 = index 1, etc.)
-    const index = (day - 1) % variations.length;
-    return variations[index];
+    const plan = dietData?.plan || dietData?.mealPlan;
+    if (!plan) return null;
+
+    if (plan.weeks && plan.weeks.length > 0) {
+      const weekIndex = Math.floor((day - 1) / 7);
+      const dayInWeek = ((day - 1) % 7) + 1;
+      const week = plan.weeks[weekIndex] || plan.weeks[weekIndex % plan.weeks.length] || plan.weeks[0];
+      if (week && Array.isArray(week.days)) {
+        const dayData =
+          week.days.find((d) => d.day === dayInWeek || d.dayNumber === dayInWeek) ||
+          week.days[dayInWeek - 1] ||
+          week.days[0];
+        if (dayData && dayData.meals && dayData.meals[mealType]) {
+          return dayData.meals[mealType];
+        }
+      }
+    }
+
+    if (plan[mealType]) return plan[mealType];
+
+    return {
+      name: `${mealType.charAt(0).toUpperCase() + mealType.slice(1)} Dish`,
+      calories: 400,
+      protein: 20,
+      carbs: 45,
+      fats: 15,
+      description: 'Healthy wholesome Indian balanced meal',
+    };
   };
 
-  const weekDays = Array.from({ length: 7 }, (_, i) => (selectedWeek - 1) * 7 + i + 1).filter(d => d <= 30);
-  const daysToGoal = 30 - getDaysCompleted();
-  const totalWeeks = 5;
+  const getMealTypesForDay = (day) => {
+    return ['breakfast', 'lunch', 'dinner', 'snacks'];
+  };
 
-  if (loading) {
+  const rawStartDate = dietData?.startDate || dietData?.planStartDate || user?.planStartDate;
+  const planStartDate = useMemo(() => {
+    return rawStartDate ? new Date(rawStartDate) : new Date();
+  }, [rawStartDate]);
+
+  const getDayCalendarDate = useCallback(
+    (dayNumber) => {
+      const base = new Date(planStartDate);
+      base.setHours(0, 0, 0, 0);
+      const d = new Date(base);
+      d.setDate(base.getDate() + (dayNumber - 1));
+      return d;
+    },
+    [planStartDate]
+  );
+
+  const getDayStatus = useCallback(
+    (dayNumber) => {
+      const dayDate = getDayCalendarDate(dayNumber);
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+
+      const targetTime = dayDate.getTime();
+      const todayTime = today.getTime();
+
+      if (targetTime === todayTime) {
+        return { status: 'today', date: dayDate };
+      }
+      if (targetTime > todayTime) {
+        return { status: 'future', date: dayDate };
+      }
+      return { status: 'past', date: dayDate };
+    },
+    [getDayCalendarDate]
+  );
+
+  const isMealCompleted = (day, mealType) => {
+    return completedMeals.has(`day${day}-${mealType}`);
+  };
+
+  const isMealToggling = (day, mealType) => {
+    return togglingMeals.has(`day${day}-${mealType}`);
+  };
+
+  const toggleMealComplete = async (day, mealType) => {
+    const { status: dayStatus } = getDayStatus(day);
+    if (dayStatus !== 'today') {
+      // Interactivity gated: only today is markable
+      return;
+    }
+
+    const key = `day${day}-${mealType}`;
+    if (togglingMeals.has(key)) return;
+
+    setTogglingMeals((prev) => new Set(prev).add(key));
+    const wasCompleted = completedMeals.has(key);
+
+    setCompletedMeals((prev) => {
+      const s = new Set(prev);
+      if (wasCompleted) s.delete(key);
+      else s.add(key);
+      try {
+        localStorage.setItem(getMealsStorageKey(), JSON.stringify(Array.from(s)));
+      } catch (e) {}
+      return s;
+    });
+
+    try {
+      const token = localStorage.getItem('token');
+      const meal = getMealForDay(day, mealType);
+      const res = await axios.post(
+        'http://localhost:3001/api/diet/toggle-meal',
+        {
+          key,
+          mealId: mealType,
+          mealType,
+          mealName: meal?.name || '',
+          calories: meal?.calories || 0,
+          dayId: day,
+          completed: !wasCompleted,
+          clientDate: new Date().toISOString(),
+        },
+        {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        }
+      );
+
+      const serverList = Array.isArray(res.data.completedMealsList)
+        ? res.data.completedMealsList
+        : Array.isArray(res.data.completedMeals)
+        ? res.data.completedMeals
+        : null;
+
+      if (serverList) {
+        syncCompletedMeals(serverList);
+        setDietData((prev) => (prev ? { ...prev, completedMeals: serverList } : prev));
+      }
+    } catch (err) {
+      console.warn('[DietPlan] Background sync for meal completion warning:', err.message);
+    } finally {
+      setTogglingMeals((prev) => {
+        const s = new Set(prev);
+        s.delete(key);
+        return s;
+      });
+    }
+  };
+
+  const getDayProgress = (day) => {
+    const mealTypes = getMealTypesForDay(day);
+    if (mealTypes.length === 0) return 0;
+    const done = mealTypes.filter((mt) => isMealCompleted(day, mt)).length;
+    return (done / mealTypes.length) * 100;
+  };
+
+  const getOverallProgress = () => {
+    if (planDurationDays === 0) return 0;
+    let total = 0;
+    let done = 0;
+    for (let day = 1; day <= planDurationDays; day++) {
+      const mealTypes = getMealTypesForDay(day);
+      total += mealTypes.length;
+      done += mealTypes.filter((mt) => isMealCompleted(day, mt)).length;
+    }
+    return total > 0 ? Math.round((done / total) * 100) : 0;
+  };
+
+  const getDaysCompleted = () => {
+    let count = 0;
+    for (let day = 1; day <= planDurationDays; day++) {
+      if (getDayProgress(day) === 100) count++;
+    }
+    return count;
+  };
+
+  const handleReset = async () => {
+    if (
+      !window.confirm(
+        'Are you sure you want to reset your meal progress? Your custom meal plan will remain intact.'
+      )
+    )
+      return;
+    setCompletedMeals(new Set());
+    try {
+      localStorage.removeItem(getMealsStorageKey());
+    } catch (e) {}
+    try {
+      const res = await axios.post('http://localhost:3001/api/diet/reset');
+      if (res.data?.startDate) {
+        setDietData((prev) =>
+          prev ? { ...prev, startDate: res.data.startDate, planStartDate: res.data.startDate, completedMeals: [] } : prev
+        );
+      }
+    } catch (err) {
+      console.warn('[DietPlan] Reset background sync warning:', err.message);
+    }
+  };
+
+  const totalWeeks = planDurationWeeks || Math.ceil(planDurationDays / 7);
+  const weekDays = Array.from(
+    { length: 7 },
+    (_, i) => (selectedWeek - 1) * 7 + i + 1
+  ).filter((d) => d <= planDurationDays);
+  const overallProgress = getOverallProgress();
+  const daysCompleted = getDaysCompleted();
+
+  if (loading || generating) {
     return (
-      <div className="min-h-screen bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 flex items-center justify-center">
-        <div className="text-center">
-          <div className="animate-spin rounded-full h-16 w-16 border-b-2 border-cyan-500 mx-auto"></div>
-          <p className="mt-4 text-slate-300 text-lg font-semibold">Generating your personalized 30-day diet plan...</p>
+      <PageContainer className="py-16 text-center space-y-8">
+        <div className="relative w-20 h-20 mx-auto flex items-center justify-center">
+          <motion.div
+            animate={{ rotate: 360 }}
+            transition={{ duration: 3, repeat: Infinity, ease: 'linear' }}
+            className="absolute inset-0 rounded-3xl bg-gradient-to-tr from-cyan-500 via-teal-400 to-indigo-600 p-[2px]"
+          >
+            <div className="w-full h-full bg-white dark:bg-[#090D16] rounded-3xl" />
+          </motion.div>
+          <Sparkles className="w-8 h-8 text-cyan-500 animate-pulse" />
         </div>
+        <div>
+          <h3 className="text-xl font-bold text-slate-900 dark:text-white">
+            {generating ? 'Crafting Your Indian Meal Plan...' : 'Loading Your Diet Hub...'}
+          </h3>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 max-w-md mx-auto">
+            Gemini AI is balancing macros and authentic recipes for your {planDurationWeeks}-week journey.
+          </p>
+        </div>
+        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-6 lg:gap-8 pt-6">
+          {[...Array(4)].map((_, i) => (
+            <Skeleton key={i} className="h-64" />
+          ))}
+        </div>
+      </PageContainer>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="max-w-md mx-auto px-4 py-20 text-center">
+        <Card className="p-8 border-rose-500/30">
+          <div className="w-14 h-14 rounded-2xl bg-rose-500/10 text-rose-500 flex items-center justify-center mx-auto mb-4">
+            <RefreshCw className="w-7 h-7" />
+          </div>
+          <h3 className="text-xl font-bold text-slate-900 dark:text-white mb-2">
+            Unable to Load Plan
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mb-6">
+            {error}
+          </p>
+          <Button
+            onClick={() => fetchDietPlan(true)}
+            variant="primary"
+            size="md"
+            leftIcon={RefreshCw}
+            className="w-full justify-center"
+          >
+            Retry Generation
+          </Button>
+        </Card>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 py-8 relative overflow-hidden">
-      {/* Animated Background */}
-      <div className="fixed inset-0 pointer-events-none">
-        <div className="absolute top-20 left-10 w-96 h-96 bg-green-500 rounded-full mix-blend-multiply filter blur-3xl opacity-10 animate-blob"></div>
-        <div className="absolute top-40 right-10 w-96 h-96 bg-orange-500 rounded-full mix-blend-multiply filter blur-3xl opacity-10 animate-blob animation-delay-2000"></div>
-        <div className="absolute bottom-20 left-1/2 w-96 h-96 bg-yellow-500 rounded-full mix-blend-multiply filter blur-3xl opacity-10 animate-blob animation-delay-4000"></div>
+    <PageContainer className="py-10 sm:py-12 lg:py-16 space-y-10 sm:space-y-12">
+      {/* ─── HEADER ────────────────────────────────────────────────────── */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+        <div>
+          <div className="flex items-center gap-2 mb-1">
+            <Badge variant="brand" size="sm">
+              AI Nutrition Engine
+            </Badge>
+            <Badge variant="accent" size="sm">
+              {user?.dietaryPreference?.replace('_', ' ') || 'Vegetarian'}
+            </Badge>
+            <span className="text-xs text-slate-400 hidden sm:inline">
+              • {dietData?.generationSource === 'fallback' ? 'Smart Database' : 'Gemini 1.5 Pro'}
+            </span>
+          </div>
+          <h1 className="text-3xl sm:text-4xl font-black text-slate-900 dark:text-white tracking-tight">
+            Your Indian Meal Plan 🍽️
+          </h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+            Nutritional breakdown customized to your taste, metabolic rate, and daily target.
+          </p>
+        </div>
+
+        {/* Duration Control & Customization */}
+        <div className="flex flex-wrap items-center gap-3 relative">
+          <button
+            type="button"
+            onClick={() => setShowDurationPicker(!showDurationPicker)}
+            className="glass-panel px-4 py-2.5 rounded-2xl flex items-center gap-3 border border-slate-200/80 dark:border-white/10 hover:border-cyan-500/40 transition-colors cursor-pointer"
+          >
+            <div className="text-left">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                Duration
+              </span>
+              <span className="text-sm font-extrabold text-slate-900 dark:text-white">
+                {durationUnit === 'days' && planDurationDays === 30
+                  ? '30 Days'
+                  : `${planDurationWeeks} Weeks`}
+              </span>
+            </div>
+            <Settings className="w-4 h-4 text-slate-400" />
+          </button>
+
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => fetchDietPlan(true)}
+            leftIcon={Sparkles}
+          >
+            Regenerate
+          </Button>
+
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={handleReset}
+            leftIcon={RotateCcw}
+            className="text-xs"
+          >
+            Reset
+          </Button>
+
+          {/* Duration dropdown */}
+          <AnimatePresence>
+            {showDurationPicker && (
+              <motion.div
+                initial={{ opacity: 0, y: 10, scale: 0.95 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 10, scale: 0.95 }}
+                transition={{ duration: 0.15 }}
+                className="absolute right-0 top-full mt-2 z-50 w-72 glass-panel dark:bg-slate-900/95 rounded-2xl p-4 shadow-2xl border border-slate-200 dark:border-white/10 space-y-2"
+              >
+                <p className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-2">
+                  Select Duration Preset
+                </p>
+                {DURATION_PRESETS.map((p) => (
+                  <button
+                    key={p.label}
+                    onClick={() => changeDuration(p)}
+                    className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold transition-colors ${
+                      planDurationWeeks === p.weeks && durationUnit === p.unit
+                        ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 border border-cyan-500/30'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5'
+                    }`}
+                  >
+                    <span>
+                      {p.icon} {p.label}
+                    </span>
+                    <span className="text-[10px] text-slate-400">{p.days} days</span>
+                  </button>
+                ))}
+
+                <div className="pt-2 border-t border-slate-200 dark:border-white/10 mt-2">
+                  <span className="text-[11px] font-medium text-slate-500 block mb-1">
+                    Custom Days (1-90)
+                  </span>
+                  <div className="flex gap-2">
+                    <input
+                      type="number"
+                      min="1"
+                      max="90"
+                      placeholder="e.g. 45"
+                      value={customDaysInput}
+                      onChange={(e) => setCustomDaysInput(e.target.value)}
+                      className="w-full px-2.5 py-1.5 text-xs rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-white/10 text-slate-900 dark:text-white"
+                    />
+                    <Button size="sm" onClick={handleCustomDurationSubmit}>
+                      Set
+                    </Button>
+                  </div>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
       </div>
 
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 relative z-10">
-        {/* Header */}
-        <div className="mb-8 animate-fade-in">
-          <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-6">
-            <div>
-              <h1 className="text-5xl md:text-6xl font-black text-white mb-3">
-                30-Day Meal Plan 🍽️
-              </h1>
-              <p className="text-slate-300 text-lg">
-                Track your daily meals and achieve your fitness goals
-              </p>
-            </div>
-            <div className="glass-dark px-8 py-5 rounded-2xl border border-white/10 shadow-2xl">
-              <div className="text-center">
-                <div className="text-cyan-400 text-sm font-bold mb-2">Days to Goal</div>
-                <div className="text-5xl font-black bg-gradient-to-r from-cyan-400 to-purple-400 bg-clip-text text-transparent">
-                  {daysToGoal}
-                </div>
-                <div className="text-slate-400 text-xs mt-1 font-semibold">days remaining</div>
-              </div>
-            </div>
+      {/* ─── PROGRESS GAUGES ───────────────────────────────────────────── */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-6 lg:gap-8">
+        <Card className="p-6 sm:p-7">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+              Plan Adherence
+            </span>
+            <Target className="w-4 h-4 text-cyan-500" />
           </div>
+          <div className="text-2xl sm:text-3xl font-black text-slate-900 dark:text-white">
+            <AnimatedCounter value={overallProgress} suffix="%" />
+          </div>
+          <div className="mt-2.5 w-full bg-slate-200/80 dark:bg-slate-800 rounded-full h-1.5 overflow-hidden">
+            <div
+              className="bg-gradient-to-r from-cyan-500 to-indigo-600 h-full rounded-full transition-all duration-500"
+              style={{ width: `${overallProgress}%` }}
+            />
+          </div>
+        </Card>
+
+        <Card className="p-6 sm:p-7">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+              Days Completed
+            </span>
+            <Calendar className="w-4 h-4 text-emerald-500" />
+          </div>
+          <div className="text-2xl sm:text-3xl font-black text-slate-900 dark:text-white">
+            <AnimatedCounter value={daysCompleted} />
+            <span className="text-sm font-semibold text-slate-400"> / {planDurationDays}</span>
+          </div>
+          <p className="text-[11px] text-slate-400 mt-1 font-medium">100% meal mark-off</p>
+        </Card>
+
+        <Card className="p-6 sm:p-7">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+              Daily Target
+            </span>
+            <Flame className="w-4 h-4 text-amber-500" />
+          </div>
+          <div className="text-2xl sm:text-3xl font-black text-slate-900 dark:text-white">
+            <AnimatedCounter value={dietData?.metrics?.targetCalories || 1800} suffix=" kcal" />
+          </div>
+          <p className="text-[11px] text-slate-400 mt-1 font-medium">Calculated calorie budget</p>
+        </Card>
+
+        <Card className="p-6 sm:p-7">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+              Meals Logged
+            </span>
+            <Award className="w-4 h-4 text-indigo-500" />
+          </div>
+          <div className="text-2xl sm:text-3xl font-black text-slate-900 dark:text-white">
+            <AnimatedCounter value={completedMeals.size} />
+          </div>
+          <p className="text-[11px] text-slate-400 mt-1 font-medium">Individual slot check-offs</p>
+        </Card>
+      </div>
+
+      {/* ─── WEEK SELECTOR BAR ─────────────────────────────────────────── */}
+      <Card className="p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setSelectedWeek(Math.max(1, selectedWeek - 1))}
+            disabled={selectedWeek === 1}
+            aria-label="Previous week"
+            className="p-2 rounded-xl border border-slate-200 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+          >
+            <ChevronLeft className="w-5 h-5 text-slate-700 dark:text-slate-300" />
+          </button>
+          <div>
+            <h2 className="text-base font-bold text-slate-900 dark:text-white">
+              Week {selectedWeek} of {totalWeeks}
+            </h2>
+            <p className="text-xs text-slate-400">
+              Days {(selectedWeek - 1) * 7 + 1} – {Math.min(selectedWeek * 7, planDurationDays)}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSelectedWeek(Math.min(totalWeeks, selectedWeek + 1))}
+            disabled={selectedWeek >= totalWeeks}
+            aria-label="Next week"
+            className="p-2 rounded-xl border border-slate-200 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+          >
+            <ChevronRight className="w-5 h-5 text-slate-700 dark:text-slate-300" />
+          </button>
         </div>
 
-        {/* Progress Overview */}
-        <div className="grid md:grid-cols-4 gap-4 mb-8 animate-slide-up">
-          <div className="glass-dark p-6 rounded-2xl border border-white/10 shadow-2xl hover:shadow-cyan-500/20 transition-all transform hover:scale-105">
-            <div className="flex items-center justify-between mb-3">
-              <Target className="w-10 h-10 text-cyan-400" />
-              <div className="text-3xl">🎯</div>
-            </div>
-            <div className="text-4xl font-black text-white">{getOverallProgress()}%</div>
-            <div className="text-slate-400 text-sm mt-1 font-semibold">Overall Progress</div>
-            <div className="mt-3 bg-slate-700/50 rounded-full h-2 overflow-hidden">
-              <div 
-                className="bg-gradient-to-r from-cyan-500 to-purple-500 h-full rounded-full transition-all duration-500" 
-                style={{ width: `${getOverallProgress()}%` }}
-              ></div>
-            </div>
-          </div>
-
-          <div className="glass-dark p-6 rounded-2xl border border-white/10 shadow-2xl hover:shadow-green-500/20 transition-all transform hover:scale-105">
-            <div className="flex items-center justify-between mb-3">
-              <Calendar className="w-10 h-10 text-green-400" />
-              <div className="text-3xl">📅</div>
-            </div>
-            <div className="text-4xl font-black text-white">{getDaysCompleted()}/30</div>
-            <div className="text-slate-400 text-sm mt-1 font-semibold">Days Completed</div>
-          </div>
-
-          <div className="glass-dark p-6 rounded-2xl border border-white/10 shadow-2xl hover:shadow-orange-500/20 transition-all transform hover:scale-105">
-            <div className="flex items-center justify-between mb-3">
-              <Flame className="w-10 h-10 text-orange-400" />
-              <div className="text-3xl">🔥</div>
-            </div>
-            <div className="text-4xl font-black text-white">{dietData?.metrics?.targetCalories || 2000}</div>
-            <div className="text-slate-400 text-sm mt-1 font-semibold">Daily Calories</div>
-          </div>
-
-          <div className="glass-dark p-6 rounded-2xl border border-white/10 shadow-2xl hover:shadow-yellow-500/20 transition-all transform hover:scale-105">
-            <div className="flex items-center justify-between mb-3">
-              <Award className="w-10 h-10 text-yellow-400" />
-              <div className="text-3xl">🏆</div>
-            </div>
-            <div className="text-4xl font-black text-white">{Object.keys(completedMeals).length}</div>
-            <div className="text-slate-400 text-sm mt-1 font-semibold">Meals Tracked</div>
-          </div>
-        </div>
-
-        {/* Week Selector */}
-        <div className="glass-dark p-6 rounded-2xl border border-white/10 mb-8 shadow-2xl">
-          <div className="flex items-center justify-between">
+        {/* Week Pill Tabs */}
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
+          {Array.from({ length: totalWeeks }, (_, i) => i + 1).map((w) => (
             <button
-              onClick={() => setSelectedWeek(Math.max(1, selectedWeek - 1))}
-              disabled={selectedWeek === 1}
-              className="p-3 bg-slate-700/50 rounded-xl hover:bg-slate-600/50 disabled:opacity-30 disabled:cursor-not-allowed transition-all transform hover:scale-110"
+              key={w}
+              type="button"
+              onClick={() => setSelectedWeek(w)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 ${
+                w === selectedWeek
+                  ? 'bg-cyan-500 text-white shadow-sm shadow-cyan-500/30'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-white/5'
+              }`}
             >
-              <ChevronLeft className="w-6 h-6 text-cyan-400" />
+              W{w}
             </button>
-            <div className="text-center">
-              <div className="text-3xl font-black text-white mb-1">Week {selectedWeek}</div>
-              <div className="text-slate-400 text-sm font-semibold">
-                Days {(selectedWeek - 1) * 7 + 1} - {Math.min(selectedWeek * 7, 30)}
-              </div>
-            </div>
-            <button
-              onClick={() => setSelectedWeek(Math.min(totalWeeks, selectedWeek + 1))}
-              disabled={selectedWeek >= totalWeeks}
-              className="p-3 bg-slate-700/50 rounded-xl hover:bg-slate-600/50 disabled:opacity-30 disabled:cursor-not-allowed transition-all transform hover:scale-110"
-            >
-              <ChevronRight className="w-6 h-6 text-cyan-400" />
-            </button>
-          </div>
-
-          {/* Week Progress Dots */}
-          <div className="flex justify-center gap-3 mt-6">
-            {Array.from({ length: totalWeeks }, (_, i) => i + 1).map(week => (
-              <button
-                key={week}
-                onClick={() => setSelectedWeek(week)}
-                className={`transition-all duration-300 ${
-                  week === selectedWeek
-                    ? 'w-12 h-3 bg-gradient-to-r from-cyan-500 to-purple-500 rounded-full'
-                    : 'w-3 h-3 bg-slate-600 rounded-full hover:bg-slate-500'
-                }`}
-              />
-            ))}
-          </div>
+          ))}
         </div>
+      </Card>
 
-        {/* 30-Day Meal Tracker */}
-        <div className="space-y-6">
-          {weekDays.map((day, index) => {
-            const dayProgress = getDayProgress(day);
-            const isFullyComplete = dayProgress === 100;
+      {/* ─── DAILY MEALS LIST ──────────────────────────────────────────── */}
+      <div className="space-y-8 sm:space-y-10">
+        {weekDays.map((day) => {
+          const dayProgress = getDayProgress(day);
+          const isFullyComplete = dayProgress === 100;
+          const { status: dayStatus, date: dayCalendarDate } = getDayStatus(day);
+          const isToday = dayStatus === 'today';
+          const isFuture = dayStatus === 'future';
+          const isPast = dayStatus === 'past';
 
-            return (
-              <div
-                key={day}
-                className="glass-dark rounded-2xl border border-white/10 overflow-hidden shadow-2xl animate-slide-up"
-                style={{ animationDelay: `${index * 100}ms` }}
-              >
-                {/* Day Header */}
-                <div className={`bg-gradient-to-r ${isFullyComplete ? 'from-green-600 via-emerald-600 to-teal-600' : 'from-cyan-600 via-purple-600 to-pink-600'} p-6`}>
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-4">
-                      <div className="w-16 h-16 bg-white/20 backdrop-blur-sm rounded-2xl flex items-center justify-center">
-                        {isFullyComplete ? (
-                          <CheckCircle className="w-10 h-10 text-white" />
-                        ) : (
-                          <span className="text-3xl font-black text-white">{day}</span>
-                        )}
-                      </div>
-                      <div>
-                        <h3 className="text-2xl font-black text-white">Day {day}</h3>
-                        <p className="text-cyan-100 text-sm font-semibold">
-                          {isFullyComplete ? '✨ All meals completed!' : 'Track your meals for today'}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="text-center">
-                      <div className="text-5xl font-black text-white">{Math.round(dayProgress)}%</div>
-                      <div className="text-cyan-100 text-xs font-semibold">Complete</div>
-                    </div>
-                  </div>
-                  {/* Progress Bar */}
-                  <div className="mt-4 bg-white/20 rounded-full h-3 overflow-hidden">
+          const formattedDate = dayCalendarDate.toLocaleDateString('en-IN', {
+            weekday: 'short',
+            day: 'numeric',
+            month: 'short',
+          });
+
+          return (
+            <motion.div
+              key={day}
+              initial={{ opacity: 0, y: 15 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.3 }}
+            >
+              <Card className="overflow-hidden">
+                {/* Day Header Banner */}
+                <div
+                  className={`p-5 sm:p-6 flex items-center justify-between ${
+                    isFullyComplete
+                      ? 'bg-emerald-500/10 border-b border-emerald-500/20'
+                      : isFuture
+                      ? 'bg-slate-100/30 dark:bg-slate-800/20 border-b border-slate-200/50 dark:border-white/5 opacity-85'
+                      : 'bg-slate-100/60 dark:bg-slate-800/40 border-b border-slate-200/80 dark:border-white/5'
+                  }`}
+                >
+                  <div className="flex items-center gap-3">
                     <div
-                      className="bg-white h-full rounded-full transition-all duration-500"
-                      style={{ width: `${dayProgress}%` }}
-                    ></div>
+                      className={`w-10 h-10 rounded-xl flex items-center justify-center font-black text-sm ${
+                        isFullyComplete
+                          ? 'bg-emerald-500 text-white'
+                          : isFuture
+                          ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-500'
+                          : 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400'
+                      }`}
+                    >
+                      {isFullyComplete ? (
+                        <Check className="w-5 h-5" />
+                      ) : isFuture ? (
+                        <Lock className="w-4 h-4" />
+                      ) : (
+                        `D${day}`
+                      )}
+                    </div>
+                    <div>
+                      <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                        <span>Day {day}</span>
+                        <span className="text-xs font-medium text-slate-400">• {formattedDate}</span>
+                        {isToday && (
+                          <Badge variant="accent" size="sm">
+                            Today
+                          </Badge>
+                        )}
+                        {isFuture && (
+                          <Badge variant="secondary" size="sm" className="opacity-75">
+                            Upcoming
+                          </Badge>
+                        )}
+                        {isPast && (
+                          <Badge variant="secondary" size="sm" className="opacity-60">
+                            Past
+                          </Badge>
+                        )}
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {isToday
+                          ? isFullyComplete
+                            ? '✨ All meal slots completed!'
+                            : 'Tap on meal cards below to log'
+                          : isFuture
+                          ? `🔒 Unlocks on ${formattedDate}`
+                          : isFullyComplete
+                          ? '✨ All meal slots completed'
+                          : 'Past day • Read-only'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-3">
+                    <span className="text-sm font-extrabold text-slate-900 dark:text-white">
+                      {Math.round(dayProgress)}%
+                    </span>
+                    <div className="w-20 hidden sm:block bg-slate-200 dark:bg-slate-700 rounded-full h-2 overflow-hidden">
+                      <div
+                        className="bg-emerald-500 h-full rounded-full transition-all duration-300"
+                        style={{ width: `${dayProgress}%` }}
+                      />
+                    </div>
                   </div>
                 </div>
 
-                {/* Meals Grid - Instagram Feed Style */}
-                <div className="p-6 grid md:grid-cols-2 lg:grid-cols-4 gap-5">
-                  {['breakfast', 'lunch', 'dinner', 'snacks'].map((mealType) => {
+                {/* 4 Meal Slots Grid */}
+                <div className="p-6 sm:p-7 grid sm:grid-cols-2 lg:grid-cols-4 gap-6 lg:gap-8">
+                  {getMealTypesForDay(day).map((mealType) => {
                     const meal = getMealForDay(day, mealType);
                     const isCompleted = isMealCompleted(day, mealType);
+                    const isToggling = isMealToggling(day, mealType);
+                    const imageUrl = meal?.image || getMealImage(mealType, meal?.name);
+
+                    // Dynamic styling based on today vs future vs past
+                    let cardClasses = 'group relative rounded-2xl overflow-hidden border transition-all ';
+                    if (isFuture) {
+                      cardClasses +=
+                        'opacity-55 grayscale-[25%] bg-slate-50/50 dark:bg-slate-900/40 border-dashed border-slate-300 dark:border-white/10 cursor-not-allowed select-none';
+                    } else if (isPast) {
+                      cardClasses += isCompleted
+                        ? 'bg-emerald-50/40 dark:bg-emerald-950/20 border-emerald-500/30 cursor-default select-none'
+                        : 'bg-slate-50/70 dark:bg-slate-900/60 border-slate-200/70 dark:border-white/10 cursor-default select-none';
+                    } else {
+                      // isToday
+                      cardClasses += isCompleted
+                        ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-500/40 ring-1 ring-emerald-500/30 cursor-pointer'
+                        : 'bg-white dark:bg-slate-900/80 border-slate-200/80 dark:border-white/10 hover:border-cyan-500/40 shadow-sm cursor-pointer';
+                    }
+
+                    if (isToggling) cardClasses += ' opacity-60 cursor-wait';
 
                     return (
-                      <div
+                      <motion.div
                         key={mealType}
-                        className={`relative bg-white rounded-2xl overflow-hidden shadow-lg transition-all duration-300 transform hover:scale-[1.02] hover:shadow-2xl cursor-pointer ${
-                          isCompleted 
-                            ? 'ring-4 ring-green-500/50' 
-                            : 'hover:shadow-cyan-500/20'
-                        }`}
-                        onClick={() => toggleMealComplete(day, mealType)}
+                        whileHover={isToday ? { y: -3 } : undefined}
+                        whileTap={isToday ? { scale: 0.98 } : undefined}
+                        onClick={isToday ? () => toggleMealComplete(day, mealType) : undefined}
+                        className={cardClasses}
                       >
-                        {/* Instagram-style Image Container */}
-                        <div className="relative aspect-square overflow-hidden">
+                        {/* Food Image Container */}
+                        <div className="relative aspect-[16/10] overflow-hidden bg-slate-100 dark:bg-slate-800">
                           <img
-                            src={getMealImage(mealType, day)}
-                            alt={mealType}
-                            className={`w-full h-full object-cover transition-all duration-300 ${isCompleted ? 'opacity-70' : 'opacity-100'}`}
+                            src={imageUrl}
+                            alt={meal?.name}
+                            className={`w-full h-full object-cover transition-transform duration-500 ${
+                              isToday ? 'group-hover:scale-105' : ''
+                            } ${isCompleted ? 'saturate-75 opacity-70' : ''}`}
+                            loading="lazy"
+                            onError={(e) => {
+                              e.target.onerror = null;
+                              e.target.src = SLOT_DEFAULTS[mealType] || SLOT_DEFAULTS.lunch;
+                            }}
                           />
-                          
-                          {/* Gradient Overlay */}
-                          <div className={`absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent`}></div>
-                          
-                          {/* Checkbox - Instagram Story Style */}
-                          <div className="absolute top-3 right-3 z-10">
-                            <div
-                              className={`w-11 h-11 rounded-full flex items-center justify-center transition-all duration-300 shadow-2xl ${
-                                isCompleted
-                                  ? 'bg-green-500 scale-110'
-                                  : 'bg-white/80 backdrop-blur-md border-2 border-white/50 hover:bg-white'
-                              }`}
-                            >
-                              {isCompleted && <Check className="w-6 h-6 text-white font-bold" />}
-                            </div>
-                          </div>
+                          <div className="absolute inset-0 bg-gradient-to-t from-slate-950/70 via-transparent to-transparent" />
 
-                          {/* Meal Type Badge - Instagram Style */}
-                          <div className="absolute top-3 left-3 bg-black/40 backdrop-blur-md px-4 py-2 rounded-full flex items-center gap-2 shadow-lg border border-white/20">
-                            <div className="text-white">{mealIcons[mealType]}</div>
-                            <span className="text-xs font-bold text-white capitalize tracking-wide">{mealType}</span>
-                          </div>
-
-                          {/* Completed Overlay */}
-                          {isCompleted && (
-                            <div className="absolute inset-0 bg-green-500/10 backdrop-blur-[2px] flex items-center justify-center">
-                              <div className="w-20 h-20 bg-green-500/90 rounded-full flex items-center justify-center shadow-2xl">
-                                <Check className="w-12 h-12 text-white" />
-                              </div>
+                          {/* Future locked overlay */}
+                          {isFuture && (
+                            <div className="absolute inset-0 bg-slate-950/40 backdrop-blur-[1px] flex items-center justify-center pointer-events-none">
+                              <span className="px-2.5 py-1 rounded-full bg-slate-900/80 text-white text-[11px] font-bold flex items-center gap-1.5 border border-white/10 shadow-lg">
+                                <Lock className="w-3 h-3 text-amber-400" />
+                                Locked
+                              </span>
                             </div>
                           )}
-                          
-                          {/* Bottom Info Overlay - Instagram Style */}
-                          <div className="absolute bottom-0 left-0 right-0 p-4 text-white">
-                            <div className="flex items-center gap-3 mb-2">
-                              <div className="flex items-center gap-1.5 bg-black/30 backdrop-blur-sm px-3 py-1.5 rounded-full">
-                                <Flame className="w-4 h-4 text-orange-400" />
-                                <span className="text-sm font-bold">{meal.calories}</span>
-                              </div>
-                              <div className="flex items-center gap-1.5 bg-black/30 backdrop-blur-sm px-3 py-1.5 rounded-full">
-                                <Zap className="w-4 h-4 text-yellow-400" />
-                                <span className="text-sm font-bold">{meal.protein}g</span>
-                              </div>
+
+                          {/* Meal Type Pill */}
+                          <div className="absolute top-2.5 left-2.5">
+                            <span className="px-2.5 py-1 rounded-full bg-slate-950/70 backdrop-blur-md text-[11px] font-bold text-white flex items-center gap-1 border border-white/15">
+                              <span>{mealEmojis[mealType]}</span>
+                              <span className="capitalize">{mealType}</span>
+                            </span>
+                          </div>
+
+                          {/* Completion Checkmark Badge */}
+                          <div className="absolute top-2.5 right-2.5">
+                            <div
+                              className={`w-7 h-7 rounded-full flex items-center justify-center transition-all shadow-md ${
+                                isCompleted
+                                  ? 'bg-emerald-500 text-white'
+                                  : isFuture
+                                  ? 'bg-slate-900/60 text-slate-500 border border-white/10'
+                                  : 'bg-white/80 dark:bg-slate-900/80 backdrop-blur-md text-slate-400 group-hover:text-cyan-500 border border-slate-200 dark:border-white/20'
+                              }`}
+                            >
+                              <Check className="w-4 h-4" />
                             </div>
+                          </div>
+
+                          {/* Calorie & Protein Chips */}
+                          <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center gap-1.5 text-[11px] font-bold text-white">
+                            <span className="px-2 py-0.5 rounded-md bg-slate-950/60 backdrop-blur-sm flex items-center gap-1">
+                              <Flame className="w-3 h-3 text-amber-400" />
+                              {meal?.calories || 400} kcal
+                            </span>
+                            <span className="px-2 py-0.5 rounded-md bg-slate-950/60 backdrop-blur-sm flex items-center gap-1">
+                              <Zap className="w-3 h-3 text-cyan-400" />
+                              {meal?.protein || 20}g P
+                            </span>
                           </div>
                         </div>
 
-                        {/* Instagram-style Caption */}
-                        <div className="p-4 bg-white">
-                          <div className="flex items-start gap-3">
-                            <div className="w-8 h-8 bg-gradient-to-br from-cyan-500 to-purple-500 rounded-full flex items-center justify-center flex-shrink-0">
-                              <span className="text-white text-xs font-bold">D{day}</span>
-                            </div>
-                            <div className="flex-1">
-                              <h4 className={`font-bold text-sm leading-snug text-gray-900 mb-1 ${isCompleted ? 'line-through opacity-60' : ''}`}>
-                                {meal.name}
-                              </h4>
-                              <div className="flex items-center gap-2 text-xs text-gray-500">
-                                <span>Day {day}</span>
-                                <span>•</span>
-                                <span className="capitalize">{mealType}</span>
-                              </div>
-                            </div>
-                          </div>
-                          
-                          {/* Instagram-style Action Bar */}
-                          <div className="flex items-center justify-between mt-3 pt-3 border-t border-gray-100">
-                            <div className="flex items-center gap-4">
-                              <button className={`transition-colors ${isCompleted ? 'text-green-500' : 'text-gray-400 hover:text-red-500'}`}>
-                                {isCompleted ? '❤️' : '🤍'}
-                              </button>
-                              <button className="text-gray-400 hover:text-cyan-500 transition-colors">
-                                💬
-                              </button>
-                            </div>
-                            <div className={`text-xs font-semibold ${isCompleted ? 'text-green-500' : 'text-gray-400'}`}>
-                              {isCompleted ? 'Completed ✓' : 'Mark as done'}
-                            </div>
+                        {/* Meal Details */}
+                        <div className="p-4 sm:p-5 space-y-2">
+                          <h4
+                            className={`text-xs sm:text-sm font-bold leading-snug line-clamp-2 ${
+                              isCompleted
+                                ? 'line-through text-slate-400 dark:text-slate-500'
+                                : isToday
+                                ? 'text-slate-900 dark:text-white group-hover:text-cyan-600 dark:group-hover:text-cyan-400'
+                                : 'text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            {meal?.name}
+                          </h4>
+
+                          <div className="flex items-center justify-between text-[11px] text-slate-400 pt-1">
+                            <span>Carbs: {meal?.carbs || 45}g</span>
+                            <span
+                              className={`font-semibold ${
+                                isCompleted
+                                  ? 'text-emerald-500'
+                                  : isFuture
+                                  ? 'text-amber-500/90 dark:text-amber-400/90'
+                                  : isToday
+                                  ? 'text-cyan-600 dark:text-cyan-400'
+                                  : 'text-slate-400'
+                              }`}
+                            >
+                              {isCompleted
+                                ? '✓ Completed'
+                                : isFuture
+                                ? `Unlocks on ${dayCalendarDate.toLocaleDateString('en-IN', { month: 'short', day: 'numeric' })}`
+                                : isToday
+                                ? 'Tap to log'
+                                : 'Not logged'}
+                            </span>
                           </div>
                         </div>
-                      </div>
+                      </motion.div>
                     );
                   })}
                 </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Nutrition Tips */}
-        {dietData?.tips && (
-          <div className="glass-dark p-8 rounded-2xl border border-white/10 shadow-2xl mt-8 animate-fade-in">
-            <h3 className="text-2xl font-black text-white mb-6 flex items-center gap-3">
-              <div className="w-12 h-12 bg-gradient-to-br from-yellow-500 to-orange-500 rounded-xl flex items-center justify-center">
-                💡
-              </div>
-              Nutrition Tips
-            </h3>
-            <div className="grid md:grid-cols-2 gap-4">
-              {dietData.tips.map((tip, index) => (
-                <div 
-                  key={index} 
-                  className="flex items-start space-x-3 p-4 bg-slate-800/50 rounded-xl border border-white/10 hover:border-cyan-500/30 transition-all"
-                >
-                  <div className="w-8 h-8 bg-gradient-to-br from-cyan-500 to-purple-500 rounded-full flex items-center justify-center flex-shrink-0">
-                    <span className="text-white font-bold text-sm">{index + 1}</span>
-                  </div>
-                  <span className="text-slate-300 leading-relaxed">{tip}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Goal Achievement Banner */}
-        {getDaysCompleted() === 30 && (
-          <div className="glass-dark p-8 rounded-2xl border-2 border-green-500 shadow-2xl shadow-green-500/30 mt-8 text-center animate-fade-in">
-            <div className="text-6xl mb-4">🎉🏆🎉</div>
-            <h2 className="text-4xl font-black text-white mb-3">Congratulations!</h2>
-            <p className="text-xl text-green-400 font-semibold mb-4">
-              You've completed all 30 days of your meal plan!
-            </p>
-            <p className="text-slate-300">
-              Amazing dedication! You're one step closer to your fitness goals. Keep going! 💪
-            </p>
-          </div>
-        )}
+              </Card>
+            </motion.div>
+          );
+        })}
       </div>
-    </div>
+
+      {/* Click-away overlay for duration popup */}
+      {showDurationPicker && (
+        <div
+          className="fixed inset-0 z-40"
+          onClick={() => setShowDurationPicker(false)}
+          aria-hidden="true"
+        />
+      )}
+    </PageContainer>
   );
 };
 
